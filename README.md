@@ -19,7 +19,7 @@
 [![Azure DevOps](https://img.shields.io/badge/CI%2FCD-Azure%20DevOps-0078D7?style=for-the-badge&logo=azuredevops&logoColor=white)](infrastructure/azure-devops/pipeline.yml)
 [![Coverage Gate](https://img.shields.io/badge/Coverage-%E2%89%A580%25-16A34A?style=for-the-badge&logo=pytest&logoColor=white)](pyproject.toml)
 
-[Architecture](#-system-architecture) · [Star Schema & SCD2](#-gold-star-schema--scd-type-2) · [Quality Gate](#-the-quality-gate) · [Run Locally](#-zero-cloud-local-quickstart) · [Cloud & CI/CD](#-azure-provisioning--cicd) · [Docs](#-documentation-index)
+[System Design](#-system-design-diagram) · [Star Schema & SCD2](#-gold-star-schema--scd-type-2) · [Quality Gate](#-the-quality-gate) · [Run Locally](#-zero-cloud-local-quickstart) · [Cloud & CI/CD](#-azure-provisioning--cicd) · [Docs](#-documentation-index)
 
 </div>
 
@@ -38,63 +38,73 @@ Most lakehouse templates stop at *"read CSV, write Parquet."* **ChronoStrata** t
 
 ---
 
-## System Architecture
-
-<div align="center">
-  <img src="docs/architecture.svg" alt="ChronoStrata Azure Databricks Lakehouse Architecture" width="100%" />
-</div>
-
-### End-to-End Execution Flow
+## System Design Diagram
 
 ```mermaid
-flowchart LR
-    subgraph SRC["Landing Sources"]
-        C["customers.csv"]
-        P["products.json"]
-        O["orders.csv"]
+flowchart TB
+    subgraph SRC["1. Source Systems"]
+        CSV1["customers.csv (CSV)"]
+        JSON1["products.json (JSON)"]
+        CSV2["orders.csv (CSV)"]
     end
 
-    subgraph BRONZE["Stratum 1: Bronze (Append-Only Delta)"]
-        B1["ingest_csv / ingest_json"]
-        B2["Lineage Metadata (_ingestion_timestamp, _source_file, _batch_id)"]
-        B1 --> B2
+    subgraph ORCH["2. Compute & Orchestration"]
+        ADF["Azure Data Factory / Databricks Jobs"]
+        LOCAL["Local Spark + Delta Runner (scripts/run_pipeline_local.py)"]
     end
 
-    subgraph SILVER["Stratum 2: Silver (Cleaned Delta)"]
-        S1["Type Casting & Trim"]
-        S2["Window Deduplication"]
-        S3["Derived Metrics (full_name, profit_margin, gross_revenue, net_revenue)"]
-        S1 --> S2 --> S3
-    end
+    subgraph LAKE["3. Storage Layer (ADLS Gen2 / Local Delta)"]
+        subgraph BRONZE["Stratum 1: Bronze (Append-Only Delta)"]
+            B1["Schema-Enforced Ingestion (CUSTOMERS / PRODUCTS / ORDERS)"]
+            B2["Lineage Stamp (_ingestion_timestamp, _source_file, _batch_id)"]
+            B1 --> B2
+        end
 
-    Q[("Quarantine Vault (*_quarantine Delta)")]
+        subgraph SILVER["Stratum 2: Silver (Cleaned Delta)"]
+            S1["Trim, Type Cast & Standardization"]
+            S2["Window Deduplication by Business Key"]
+            S3["Derived Metrics (full_name, profit_margin, gross_revenue, net_revenue)"]
+            S1 --> S2 --> S3
+        end
 
-    subgraph GATE["Stratum 3: Quality Gate"]
-        G1["Table Rules (not_null, unique, regex, in_set, ranges, dates)"]
-        G2["Cross-Table Referential Integrity"]
-        G3{"Critical Failure?"}
-        G1 --> G3
-        G2 --> G3
-    end
+        QUAR[("Quarantine Vault (*_quarantine Delta)")]
 
-    subgraph GOLD["Stratum 4: Gold Star Schema"]
-        D1["dim_date (2023-2025)"]
-        D2["dim_customer (SCD Type 2)"]
-        D3["dim_product (SCD Type 2)"]
-        F1["fact_orders (Surrogate Keys)"]
-        D1 --> F1
-        D2 --> F1
-        D3 --> F1
+        subgraph GATE["Stratum 3: Fail-Closed Quality Gate"]
+            G1["Table Rules (not_null, unique, regex, in_set, greater_than, between, dates)"]
+            G2["Cross-Table Referential Integrity (left_anti joins)"]
+            G3{"Critical Failure?"}
+            G1 --> G3
+            G2 --> G3
+        end
+
+        subgraph GOLD["Stratum 4: Gold Star Schema"]
+            D1["dim_date (2023-2025 Calendar + Fiscal)"]
+            D2["dim_customer (SCD Type 2 via SHA-256)"]
+            D3["dim_product (SCD Type 2 via SHA-256)"]
+            F1["fact_orders (Surrogate Keys & Revenue)"]
+            D1 --> F1
+            D2 --> F1
+            D3 --> F1
+        end
     end
 
     HALT["Raise DataQualityError (Pipeline Halted)"]
 
-    C & P & O --> B1
+    subgraph PLATFORM["4. Platform Governance, IaC & Delivery"]
+        TF["Terraform IaC (RG, ADLS Gen2, Databricks, Key Vault, ADF)"]
+        CICD["Azure DevOps CI/CD (Lint -> Test >=80% Cov -> Build -> Deploy)"]
+    end
+
+    CSV1 & JSON1 & CSV2 --> ADF
+    CSV1 & JSON1 & CSV2 --> LOCAL
+    ADF & LOCAL --> B1
     B2 --> S1
-    S1 -- "Invalid Rows" --> Q
+    S1 -- "Invalid Rows" --> QUAR
     S3 --> G1 & G2
     G3 -- "PASS" --> D1 & D2 & D3
     G3 -- "FAIL" --> HALT
+    TF -. "Provisions" .-> LAKE
+    CICD -. "Deploys src, notebooks, config" .-> ADF
 ```
 
 ---
@@ -359,7 +369,6 @@ chronostrata/
 │       ├── orders.csv                     # 30 sample order rows (+ header)
 │       └── products.json                  # 12 sample product records
 ├── docs/
-│   ├── architecture.svg                   # High-resolution dark-mode architecture diagram
 │   ├── data_dictionary.md                 # Layer-by-layer schema & transformation catalog
 │   └── operations_runbook.md              # Local, Terraform, Azure DevOps, & SCD2 maintenance guide
 ├── infrastructure/
@@ -403,6 +412,5 @@ chronostrata/
 | :--- | :--- |
 | [Data Dictionary](docs/data_dictionary.md) | Complete column-level reference for Bronze, Silver, Quarantine, and Gold Star Schema tables |
 | [Operations Runbook](docs/operations_runbook.md) | Step-by-step local execution, Terraform bootstrap, CI/CD variables, and SCD2/Quarantine auditing |
-| [Architecture Diagram](docs/architecture.svg) | Visual end-to-end Azure Databricks Lakehouse blueprint |
 | [Pipeline Config](config/pipeline_config.yaml) | Storage paths, Delta optimize/vacuum retention, Z-Order columns, and Spark tuning |
 | [Quality Rules Config](config/data_quality_rules.yaml) | Declarative validation rules, severity thresholds, and cross-table integrity specs |
